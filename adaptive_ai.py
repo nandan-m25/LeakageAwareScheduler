@@ -4,8 +4,12 @@ import numpy as np
 
 from sklearn.ensemble import RandomForestClassifier
 
-
 DATA_FILE = "data.csv"
+
+CPU_WEIGHT = 0.35
+MEMORY_WEIGHT = 0.45
+CONTEXT_WEIGHT = 0.20
+CONTEXT_LIMIT = 10_000_000
 
 POLICIES = [
     "FCFS",
@@ -14,16 +18,56 @@ POLICIES = [
     "PRIORITY"
 ]
 
+WORKLOADS = {
+    "CPU": 0,
+    "MEMORY": 1,
+    "CACHE": 2,
+    "MIXED": 3
+}
 
-# ============================================================
-# READ REAL SYSTEM DATA
-# ============================================================
+
+# ------------------------------------------------------------
+# COMMON RISK CALCULATION
+# ------------------------------------------------------------
+
+def calculate_risk(cpu, memory, context):
+
+    cpu = max(0, min(100, float(cpu)))
+    memory = max(0, min(100, float(memory)))
+
+    context_score = max(
+        0,
+        min(100, float(context) / CONTEXT_LIMIT * 100)
+    )
+
+    risk = (
+        cpu * CPU_WEIGHT
+        + memory * MEMORY_WEIGHT
+        + context_score * CONTEXT_WEIGHT
+    )
+
+    return round(min(100, risk), 2)
+
+
+def get_risk_level(risk):
+
+    if risk >= 65:
+        return "HIGH"
+    elif risk >= 35:
+        return "MEDIUM"
+    return "LOW"
+
+
+# ------------------------------------------------------------
+# READ SYSTEM DATA
+# ------------------------------------------------------------
 
 def read_system_data():
 
     if not os.path.exists(DATA_FILE):
-        print("ERROR: data.csv not found.")
-        return None
+        raise FileNotFoundError(
+            "data.csv not found. Run monitor.py first."
+        )
 
     rows = []
 
@@ -43,7 +87,7 @@ def read_system_data():
                 clean = {
                     k.strip().lower(): v.strip()
                     for k, v in row.items()
-                    if k
+                    if k and v is not None
                 }
 
                 rows.append({
@@ -55,58 +99,23 @@ def read_system_data():
                     "workload": clean["workload"].upper()
                 })
 
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, AttributeError):
                 continue
-
-    if not rows:
-        return None
 
     return rows
 
 
-# ============================================================
-# ADAPTIVE RISK
-# ============================================================
-
-def calculate_risk(cpu, memory, context):
-
-    cpu_score = min(cpu, 100)
-
-    memory_score = min(memory, 100)
-
-    context_score = min(
-        context / 10_000_000 * 100,
-        100
-    )
-
-    risk = (
-        cpu_score * 0.30
-        + memory_score * 0.50
-        + context_score * 0.20
-    )
-
-    return round(risk, 2)
-
-
-# ============================================================
+# ------------------------------------------------------------
 # WORKLOAD FEATURES
-# ============================================================
+# ------------------------------------------------------------
 
 def workload_code(workload):
-
-    mapping = {
-        "CPU": 0,
-        "MEMORY": 1,
-        "CACHE": 2,
-        "MIXED": 3
-    }
-
-    return mapping.get(workload, 3)
+    return WORKLOADS.get(workload.upper(), 3)
 
 
-# ============================================================
-# GENERATE TRAINING DATA
-# ============================================================
+# ------------------------------------------------------------
+# GENERATE SYNTHETIC TRAINING DATA
+# ------------------------------------------------------------
 
 def create_training_data():
 
@@ -117,15 +126,14 @@ def create_training_data():
 
     for _ in range(4000):
 
-        workload = rng.integers(0, 4)
+        workload = int(rng.integers(0, 4))
 
         cpu = rng.uniform(5, 100)
-
-        memory = rng.uniform(20, 98)
+        memory = rng.uniform(5, 100)
 
         context = rng.uniform(
             100_000,
-            10_000_000
+            CONTEXT_LIMIT
         )
 
         risk = calculate_risk(
@@ -134,30 +142,23 @@ def create_training_data():
             context
         )
 
-        # Adaptive training policy.
-        #
-        # These are starting policies.
-        # Later we will replace this with
-        # experimentally measured labels.
+        # These are heuristic-generated training labels.
+        # They are not experimentally proven optimal policies.
 
         if risk >= 80:
 
-            if memory >= cpu:
-                policy = "PRIORITY"
-            else:
-                policy = "ROUND ROBIN"
+            policy = (
+                "PRIORITY"
+                if memory >= cpu
+                else "ROUND ROBIN"
+            )
 
         elif risk >= 60:
 
             if workload == 1:
                 policy = "PRIORITY"
-
-            elif workload == 0:
-                policy = "ROUND ROBIN"
-
             elif workload == 2:
                 policy = "SJF"
-
             else:
                 policy = "ROUND ROBIN"
 
@@ -165,42 +166,41 @@ def create_training_data():
 
             if workload == 0:
                 policy = "ROUND ROBIN"
-
             elif workload == 1:
                 policy = "PRIORITY"
-
             elif workload == 2:
                 policy = "SJF"
-
             else:
                 policy = "FCFS"
 
         X.append([
             cpu,
             memory,
-            context / 10_000_000,
+            context / CONTEXT_LIMIT,
             workload,
             risk
         ])
 
         y.append(policy)
 
-    return np.array(X), np.array(y)
+    return np.asarray(X), np.asarray(y)
 
 
-# ============================================================
-# TRAIN MODEL
-# ============================================================
+# ------------------------------------------------------------
+# TRAIN RANDOM FOREST
+# ------------------------------------------------------------
 
 def train_model():
 
     X, y = create_training_data()
 
     model = RandomForestClassifier(
-        n_estimators=300,
+        n_estimators=200,
         max_depth=12,
+        min_samples_leaf=2,
         random_state=42,
-        class_weight="balanced"
+        class_weight="balanced",
+        n_jobs=-1
     )
 
     model.fit(X, y)
@@ -208,24 +208,22 @@ def train_model():
     return model
 
 
-# ============================================================
-# MAIN ADAPTIVE AI
-# ============================================================
+# ------------------------------------------------------------
+# ADAPTIVE AI CONTROLLER
+# ------------------------------------------------------------
 
 def main():
 
-    print("\n")
-    print("=" * 70)
-    print("          ADAPTIVEMIND AI CONTROLLER")
+    print("\n" + "=" * 70)
+    print("             ADAPTIVEMIND AI CONTROLLER")
     print("=" * 70)
 
     rows = read_system_data()
 
     if not rows:
-        print("No monitoring data available.")
+        print("No valid monitoring data available.")
         return
 
-    # Latest real laptop measurement
     current = rows[-1]
 
     cpu = current["cpu"]
@@ -239,73 +237,38 @@ def main():
         context
     )
 
-    print("\nREAL SYSTEM STATE")
+    print("\nREAL SYSTEM MEASUREMENTS")
     print("-" * 70)
 
-    print(f"CPU Usage          : {cpu:.2f}%")
-    print(f"Memory Usage       : {memory:.2f}%")
-    print(f"Context Switches   : {context:.0f}")
-    print(f"Detected Workload  : {workload}")
-    print(f"Adaptive Risk      : {risk:.2f}/100")
+    print(f"CPU Usage         : {cpu:.2f}%")
+    print(f"Memory Usage      : {memory:.2f}%")
+    print(f"Context Switches  : {context:.0f}")
+    print(f"Workload          : {workload}")
+    print(f"Adaptive Risk     : {risk:.2f}/100")
+    print(f"Risk Level        : {get_risk_level(risk)}")
 
-    # --------------------------------------------------------
-    # Train adaptive model
-    # --------------------------------------------------------
-
-    print("\nTraining AdaptiveMind model...")
+    print("\nTraining Random Forest model...")
 
     model = train_model()
 
-    feature_vector = [[
+    features = [[
         cpu,
         memory,
-        context / 10_000_000,
+        context / CONTEXT_LIMIT,
         workload_code(workload),
         risk
     ]]
 
-    prediction = model.predict(
-        feature_vector
-    )[0]
+    prediction = model.predict(features)[0]
+    probabilities = model.predict_proba(features)[0]
 
-    probabilities = model.predict_proba(
-        feature_vector
-    )[0]
-
-    # --------------------------------------------------------
-    # Result
-    # --------------------------------------------------------
-
-    print("\n")
-    print("=" * 70)
-    print("             ADAPTIVEMIND DECISION")
+    print("\n" + "=" * 70)
+    print("                ADAPTIVE AI DECISION")
     print("=" * 70)
 
-    print(
-        f"\nRecommended Policy : "
-        f"{prediction}"
-    )
+    print(f"\nRecommended Policy : {prediction}")
 
-    print(
-        f"Current Risk      : "
-        f"{risk:.2f}/100"
-    )
-
-    if risk >= 80:
-        level = "HIGH"
-    elif risk >= 60:
-        level = "MEDIUM-HIGH"
-    elif risk >= 35:
-        level = "MEDIUM"
-    else:
-        level = "LOW"
-
-    print(
-        f"Risk Level        : "
-        f"{level}"
-    )
-
-    print("\nPolicy Confidence")
+    print("\nPolicy Confidence:")
 
     for policy, probability in zip(
         model.classes_,
@@ -313,15 +276,24 @@ def main():
     ):
 
         print(
-            f"{policy:<15} "
-            f"{probability * 100:>6.2f}%"
+            f"{policy:<18}: {probability * 100:.2f}%"
         )
 
-    print("\n")
-    print("=" * 70)
-    print("        REAL-TIME ADAPTIVE DECISION COMPLETE")
+    print("\nModel Information:")
+    print("Algorithm : Random Forest Classifier")
+    print("Training  : Synthetic heuristic-generated labels")
+    print("Purpose   : Demonstration of adaptive policy selection")
+    print("Note      : Confidence is not real-world accuracy.")
+
+    print("\n" + "=" * 70)
+    print("             AI DECISION COMPLETED")
     print("=" * 70)
 
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+    except (FileNotFoundError, PermissionError, OSError) as error:
+        print(f"ERROR: {error}")

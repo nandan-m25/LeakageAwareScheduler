@@ -2,7 +2,6 @@ import csv
 import os
 import time
 import psutil
-from datetime import datetime
 
 # ============================================================
 # AdaptiveMind - Adaptive Scheduling Control Engine
@@ -10,6 +9,11 @@ from datetime import datetime
 
 DATA_FILE = "data.csv"
 REFRESH_SECONDS = 3
+
+CPU_WEIGHT = 0.35
+MEMORY_WEIGHT = 0.45
+CONTEXT_WEIGHT = 0.20
+CONTEXT_LIMIT = 10_000_000
 
 # ============================================================
 # COLORS
@@ -21,7 +25,6 @@ GREEN = "\033[92m"
 YELLOW = "\033[93m"
 RED = "\033[91m"
 WHITE = "\033[97m"
-BLUE = "\033[94m"
 GRAY = "\033[90m"
 
 # ============================================================
@@ -42,8 +45,9 @@ PROTECTED_PROCESSES = {
     "winlogon.exe",
 }
 
+
 # ============================================================
-# HEADER
+# DISPLAY
 # ============================================================
 
 def clear_screen():
@@ -52,14 +56,13 @@ def clear_screen():
 
 def print_header():
     print(CYAN + "=" * 70 + RESET)
-    print(CYAN + "              ADAPTIVEMIND" + RESET)
-    print(WHITE + "          ADAPTIVE SCHEDULING CONTROL" + RESET)
+    print(CYAN + "                 ADAPTIVEMIND" + RESET)
+    print(WHITE + "           ADAPTIVE SCHEDULING CONTROL" + RESET)
     print(CYAN + "=" * 70 + RESET)
-    print()
 
 
 # ============================================================
-# READ DATA FROM CSV
+# READ LATEST MONITORING DATA
 # ============================================================
 
 def read_latest_data():
@@ -68,37 +71,36 @@ def read_latest_data():
         return None
 
     try:
-        with open(DATA_FILE, "r", newline="", encoding="utf-8") as file:
+        with open(
+            DATA_FILE,
+            "r",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
 
             reader = csv.DictReader(file)
-            rows = list(reader)
 
-            if not rows:
-                return None
-
-            for row in reversed(rows):
+            for row in reversed(list(reader)):
 
                 try:
-                    cpu = float(row.get("cpu", 0))
-                    memory = float(row.get("memory", 0))
-
-                    process = row.get("process", "Unknown")
-                    workload = row.get("workload", "UNKNOWN")
+                    clean = {
+                        key.strip().lower(): value.strip()
+                        for key, value in row.items()
+                        if key and value is not None
+                    }
 
                     return {
-                        "cpu": cpu,
-                        "memory": memory,
-                        "process": process,
-                        "workload": workload,
-                        "timestamp": row.get(
-                            "timestamp",
-                            datetime.now().strftime(
-                                "%Y-%m-%d %H:%M:%S"
-                            )
+                        "timestamp": clean["timestamp"],
+                        "cpu": float(clean["cpu"]),
+                        "memory": float(clean["memory"]),
+                        "process": clean.get("process", "Unknown"),
+                        "workload": clean.get("workload", "NORMAL"),
+                        "context_switches": int(
+                            float(clean["context_switches"])
                         )
                     }
 
-                except (ValueError, TypeError):
+                except (ValueError, KeyError, AttributeError):
                     continue
 
     except (PermissionError, OSError):
@@ -108,19 +110,29 @@ def read_latest_data():
 
 
 # ============================================================
-# RISK CALCULATION
+# ADAPTIVE RISK CALCULATION
 # ============================================================
 
-def calculate_risk(cpu, memory):
+def calculate_risk(cpu, memory, context_switches):
 
-    # CPU contributes 45%
-    # Memory contributes 55%
+    cpu = max(0, min(100, float(cpu)))
+    memory = max(0, min(100, float(memory)))
 
-    risk = (cpu * 0.45) + (memory * 0.55)
+    context_score = max(
+        0,
+        min(
+            100,
+            (float(context_switches) / CONTEXT_LIMIT) * 100
+        )
+    )
 
-    risk = max(0, min(100, risk))
+    risk = (
+        cpu * CPU_WEIGHT
+        + memory * MEMORY_WEIGHT
+        + context_score * CONTEXT_WEIGHT
+    )
 
-    return round(risk, 2)
+    return round(min(100, risk), 2)
 
 
 # ============================================================
@@ -135,8 +147,7 @@ def get_risk_level(risk):
     elif risk >= 35:
         return "MEDIUM"
 
-    else:
-        return "LOW"
+    return "LOW"
 
 
 # ============================================================
@@ -148,16 +159,8 @@ def get_scheduler_decision(risk):
     if risk >= 65:
         return "DEFER"
 
-    elif risk >= 35:
-        return "ALLOW"
+    return "ALLOW"
 
-    else:
-        return "ALLOW"
-
-
-# ============================================================
-# PRIORITY
-# ============================================================
 
 def get_priority(risk):
 
@@ -167,13 +170,8 @@ def get_priority(risk):
     elif risk >= 35:
         return "NORMAL PRIORITY"
 
-    else:
-        return "HIGH PRIORITY"
+    return "HIGH PRIORITY"
 
-
-# ============================================================
-# RECOMMENDED ACTION
-# ============================================================
 
 def get_action(risk):
 
@@ -183,12 +181,11 @@ def get_action(risk):
     elif risk >= 35:
         return "NORMAL PRIORITY"
 
-    else:
-        return "ALLOW / HIGH PRIORITY"
+    return "ALLOW / HIGH PRIORITY"
 
 
 # ============================================================
-# FIND REAL ACTIVE PROCESS
+# FIND ACTIVE PROCESS
 # ============================================================
 
 def find_active_process():
@@ -200,30 +197,28 @@ def find_active_process():
     ):
 
         try:
-
             name = proc.info["name"]
 
             if not name:
                 continue
 
-            if name in PROTECTED_PROCESSES:
+            if name.lower() in {
+                item.lower() for item in PROTECTED_PROCESSES
+            }:
                 continue
 
             cpu = proc.info["cpu_percent"] or 0
             memory = proc.info["memory_percent"] or 0
 
-            # Ignore processes with almost no activity
             if cpu < 0.5 and memory < 0.1:
                 continue
 
-            candidates.append(
-                {
-                    "pid": proc.info["pid"],
-                    "name": name,
-                    "cpu": cpu,
-                    "memory": memory
-                }
-            )
+            candidates.append({
+                "pid": proc.info["pid"],
+                "name": name,
+                "cpu": cpu,
+                "memory": memory
+            })
 
         except (
             psutil.NoSuchProcess,
@@ -235,9 +230,8 @@ def find_active_process():
     if not candidates:
         return None
 
-    # Highest CPU activity first
     candidates.sort(
-        key=lambda x: x["cpu"],
+        key=lambda item: item["cpu"],
         reverse=True
     )
 
@@ -245,127 +239,84 @@ def find_active_process():
 
 
 # ============================================================
-# SAFE PRIORITY APPLICATION
+# SAFE PROCESS PRIORITY APPLICATION
 # ============================================================
 
-def apply_priority(process_name, priority):
+def apply_priority(process_info, priority):
 
-    if not process_name:
+    if process_info is None:
+        return False
+
+    process_name = process_info["name"]
+    process_pid = process_info["pid"]
+
+    if process_name.lower() in {
+        item.lower() for item in PROTECTED_PROCESSES
+    }:
+        print(YELLOW + "Protected process skipped." + RESET)
+        return False
+
+    # This priority mapping is for Windows.
+    if os.name != "nt":
         print(
             YELLOW +
-            "⚠ No active process available."
+            "Windows priority control is unavailable on this OS."
             + RESET
         )
         return False
 
-    # NEVER modify protected processes
-    if process_name in PROTECTED_PROCESSES:
+    priority_map = {
+        "HIGH PRIORITY": psutil.HIGH_PRIORITY_CLASS,
+        "NORMAL PRIORITY": psutil.NORMAL_PRIORITY_CLASS,
+        "LOW PRIORITY": psutil.BELOW_NORMAL_PRIORITY_CLASS
+    }
 
-        print(
-            YELLOW +
-            f"⚠ Protected process skipped: {process_name}"
-            + RESET
-        )
-
-        return False
-
-    target = None
+    selected_priority = priority_map.get(
+        priority,
+        psutil.NORMAL_PRIORITY_CLASS
+    )
 
     try:
+        target = psutil.Process(process_pid)
 
-        for proc in psutil.process_iter(
-            ["pid", "name"]
-        ):
-
-            try:
-
-                name = proc.info["name"]
-
-                if (
-                    name
-                    and name.lower()
-                    == process_name.lower()
-                ):
-
-                    target = proc
-                    break
-
-            except (
-                psutil.NoSuchProcess,
-                psutil.AccessDenied,
-                psutil.ZombieProcess
-            ):
-                continue
-
-        if target is None:
-
-            print(
-                YELLOW +
-                f"⚠ Process not found: {process_name}"
-                + RESET
-            )
-
+        # Verify that the PID still belongs to the same process.
+        if target.name().lower() != process_name.lower():
             return False
-
-        priority_map = {
-
-            "HIGH PRIORITY":
-                psutil.HIGH_PRIORITY_CLASS,
-
-            "NORMAL PRIORITY":
-                psutil.NORMAL_PRIORITY_CLASS,
-
-            "LOW PRIORITY":
-                psutil.BELOW_NORMAL_PRIORITY_CLASS
-        }
-
-        selected_priority = priority_map.get(
-            priority,
-            psutil.NORMAL_PRIORITY_CLASS
-        )
 
         target.nice(selected_priority)
 
         print(
             GREEN +
-            f"✓ Priority applied: "
-            f"{target.name()} → {priority}"
+            f"Priority applied: {process_name} "
+            f"(PID {process_pid}) -> {priority}"
             + RESET
         )
 
         return True
 
     except psutil.AccessDenied:
-
         print(
             YELLOW +
-            f"⚠ Permission denied: "
-            f"{process_name}"
+            f"Permission denied while changing {process_name}."
             + RESET
         )
-
-        return False
 
     except psutil.NoSuchProcess:
-
         print(
             YELLOW +
-            f"⚠ Process ended: "
+            f"Process ended before priority could be changed: "
             f"{process_name}"
             + RESET
         )
 
-        return False
-
-    except Exception as error:
-
+    except (psutil.Error, OSError) as error:
         print(
             YELLOW +
-            f"⚠ Priority change skipped: {error}"
+            f"Priority change skipped: {error}"
             + RESET
         )
 
-        return False
+    return False
 
 
 # ============================================================
@@ -406,194 +357,68 @@ def display_status(
     clear_screen()
     print_header()
 
-    print(
-        f"{WHITE}Timestamp       : "
-        f"{data['timestamp']}{RESET}"
-    )
-
-    print(
-        f"{WHITE}CPU Utilization : "
-        f"{data['cpu']:.2f}%{RESET}"
-    )
-
-    print(
-        f"{WHITE}Memory Usage    : "
-        f"{data['memory']:.2f}%{RESET}"
-    )
-
-    print(
-        f"{WHITE}Workload        : "
-        f"{data['workload']}{RESET}"
-    )
-
-    print()
+    print(f"{WHITE}Timestamp          : {data['timestamp']}{RESET}")
+    print(f"{WHITE}CPU Utilization    : {data['cpu']:.2f}%{RESET}")
+    print(f"{WHITE}Memory Usage       : {data['memory']:.2f}%{RESET}")
+    print(f"{WHITE}Context Switches   : {data['context_switches']}{RESET}")
+    print(f"{WHITE}Workload           : {data['workload']}{RESET}")
 
     print(CYAN + "-" * 70 + RESET)
 
-    # Risk
     risk_color = GREEN
 
     if risk >= 65:
         risk_color = RED
-
     elif risk >= 35:
         risk_color = YELLOW
 
-    print(
-        f"{WHITE}Risk            : "
-        f"{risk_color}{risk:.2f}/100{RESET}"
-    )
-
-    print(
-        f"{WHITE}Risk Level      : "
-        f"{risk_color}{level}{RESET}"
-    )
-
-    print(
-        f"{WHITE}Decision        : "
-        f"{decision}{RESET}"
-    )
-
-    print(
-        f"{WHITE}Priority        : "
-        f"{priority}{RESET}"
-    )
-
-    print(
-        f"{WHITE}Action          : "
-        f"{action}{RESET}"
-    )
-
-    print(
-        f"{WHITE}Trend           : "
-        f"{trend}{RESET}"
-    )
+    print(f"{WHITE}Adaptive Risk      : {risk_color}{risk:.2f}/100{RESET}")
+    print(f"{WHITE}Risk Level         : {risk_color}{level}{RESET}")
+    print(f"{WHITE}Scheduling Decision: {decision}{RESET}")
+    print(f"{WHITE}Priority           : {priority}{RESET}")
+    print(f"{WHITE}Recommended Action : {action}{RESET}")
+    print(f"{WHITE}Risk Trend         : {trend}{RESET}")
 
     print(CYAN + "-" * 70 + RESET)
 
     if active_process:
 
         print(
-            f"{WHITE}Active Process  : "
-            f"{GREEN}"
-            f"{active_process['name']}"
-            f"{RESET}"
+            f"{WHITE}Active Process     : "
+            f"{GREEN}{active_process['name']}{RESET}"
         )
 
-        print(
-            f"{GRAY}PID             : "
-            f"{active_process['pid']}"
-            f"{RESET}"
-        )
-
-        print(
-            f"{GRAY}Process CPU     : "
-            f"{active_process['cpu']:.2f}%"
-            f"{RESET}"
-        )
-
-        print(
-            f"{GRAY}Process Memory  : "
-            f"{active_process['memory']:.2f}%"
-            f"{RESET}"
-        )
+        print(f"{GRAY}PID                : {active_process['pid']}{RESET}")
+        print(f"{GRAY}Process CPU        : {active_process['cpu']:.2f}%{RESET}")
+        print(f"{GRAY}Process Memory     : {active_process['memory']:.2f}%{RESET}")
 
     else:
-
-        print(
-            f"{YELLOW}"
-            "Active Process  : No suitable active process"
-            f"{RESET}"
-        )
+        print(YELLOW + "No suitable active process found." + RESET)
 
     print(CYAN + "-" * 70 + RESET)
 
-    # Resource pressure explanation
     if level == "HIGH":
-
-        print(
-            RED +
-            "● HIGH RESOURCE PRESSURE" +
-            RESET
-        )
-
-        print(
-            "→ System is under heavy resource pressure."
-        )
-
-        print(
-            "→ New workloads should be deferred."
-        )
+        print(RED + "HIGH RESOURCE PRESSURE DETECTED" + RESET)
+        print("New non-critical workloads should be deferred.")
 
     elif level == "MEDIUM":
-
-        print(
-            YELLOW +
-            "● MEDIUM RESOURCE PRESSURE" +
-            RESET
-        )
-
-        print(
-            "→ Scheduling policy: NORMAL"
-        )
-
-        print(
-            "→ System is operating under moderate pressure."
-        )
+        print(YELLOW + "MODERATE RESOURCE PRESSURE" + RESET)
+        print("Continue normal scheduling and monitor resources.")
 
     else:
-
-        print(
-            GREEN +
-            "● LOW RESOURCE PRESSURE" +
-            RESET
-        )
-
-        print(
-            "→ System can safely prioritize active workloads."
-        )
-
-    print()
+        print(GREEN + "LOW RESOURCE PRESSURE" + RESET)
+        print("System resources are currently within the low-risk range.")
 
     if trend == "INCREASING":
-
-        print(
-            YELLOW +
-            "▲ Risk trend is increasing." +
-            RESET
-        )
-
-        print(
-            "→ Adaptive scheduler should prepare for higher pressure."
-        )
+        print(YELLOW + "Risk trend is increasing." + RESET)
 
     elif trend == "DECREASING":
-
-        print(
-            GREEN +
-            "▼ Risk trend is decreasing." +
-            RESET
-        )
-
-        print(
-            "→ System conditions are improving."
-        )
+        print(GREEN + "Risk trend is decreasing." + RESET)
 
     else:
+        print(CYAN + "Risk trend is stable." + RESET)
 
-        print(
-            CYAN +
-            "● Risk trend is stable." +
-            RESET
-        )
-
-    print()
-
-    print(
-        GRAY +
-        "Press CTRL+C to stop."
-        + RESET
-    )
+    print("\nPress CTRL+C to stop.")
 
 
 # ============================================================
@@ -605,36 +430,16 @@ def main():
     previous_risk = None
 
     print_header()
-
-    print(
-        GREEN +
-        "AdaptiveMind Control Engine Started"
-        + RESET
-    )
-
-    print(
-        f"{WHITE}Reading data from: "
-        f"{DATA_FILE}{RESET}"
-    )
-
-    print(
-        f"{WHITE}Refresh interval: "
-        f"{REFRESH_SECONDS} seconds{RESET}"
-    )
-
-    print()
+    print(GREEN + "AdaptiveMind Control Engine Started" + RESET)
+    print(f"Reading data from: {DATA_FILE}")
+    print(f"Refresh interval: {REFRESH_SECONDS} seconds")
 
     time.sleep(2)
 
     while True:
 
         try:
-
             data = read_latest_data()
-
-            # ------------------------------------------------
-            # If CSV has no usable data
-            # ------------------------------------------------
 
             if data is None:
 
@@ -643,70 +448,40 @@ def main():
 
                 print(
                     YELLOW +
-                    "⚠ Waiting for monitoring data..."
+                    "Waiting for valid monitoring data..."
                     + RESET
                 )
 
-                print(
-                    f"Make sure {DATA_FILE} "
-                    f"is being generated by monitor.py."
-                )
+                print("Make sure monitor.py is running.")
 
                 time.sleep(REFRESH_SECONDS)
-
                 continue
 
-            # ------------------------------------------------
-            # Calculate adaptive risk
-            # ------------------------------------------------
-
-            cpu = data["cpu"]
-            memory = data["memory"]
-
             risk = calculate_risk(
-                cpu,
-                memory
+                data["cpu"],
+                data["memory"],
+                data["context_switches"]
             )
 
             level = get_risk_level(risk)
-
-            decision = get_scheduler_decision(
-                risk
-            )
-
-            priority = get_priority(
-                risk
-            )
-
-            action = get_action(
-                risk
-            )
+            decision = get_scheduler_decision(risk)
+            priority = get_priority(risk)
+            action = get_action(risk)
 
             trend = get_trend(
                 previous_risk,
                 risk
             )
 
-            # ------------------------------------------------
-            # Find actual active process
-            # ------------------------------------------------
-
             active_process = find_active_process()
 
-            # ------------------------------------------------
-            # Apply scheduling policy safely
-            # ------------------------------------------------
-
+            # Apply priority only to the selected active process.
+            # This changes the actual Windows process priority.
             if active_process:
-
                 apply_priority(
-                    active_process["name"],
+                    active_process,
                     priority
                 )
-
-            # ------------------------------------------------
-            # Display everything
-            # ------------------------------------------------
 
             display_status(
                 data=data,
@@ -724,45 +499,15 @@ def main():
             time.sleep(REFRESH_SECONDS)
 
         except KeyboardInterrupt:
-
-            print()
-
-            print(
-                CYAN +
-                "=" * 70 +
-                RESET
-            )
-
-            print(
-                GREEN +
-                "AdaptiveMind Control Engine Stopped"
-                + RESET
-            )
-
-            print(
-                CYAN +
-                "=" * 70 +
-                RESET
-            )
-
+            print("\n" + CYAN + "=" * 70 + RESET)
+            print(GREEN + "AdaptiveMind Control Engine Stopped" + RESET)
+            print(CYAN + "=" * 70 + RESET)
             break
 
-        except Exception as error:
-
-            print()
-
-            print(
-                RED +
-                f"⚠ Controller error: {error}"
-                + RESET
-            )
-
+        except (psutil.Error, OSError, ValueError) as error:
+            print(RED + f"Controller error: {error}" + RESET)
             time.sleep(REFRESH_SECONDS)
 
-
-# ============================================================
-# START PROGRAM
-# ============================================================
 
 if __name__ == "__main__":
     main()

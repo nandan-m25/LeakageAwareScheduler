@@ -1,29 +1,15 @@
 """
-AdaptiveMind - REAL NEXT-SAMPLE PREDICTOR
-=========================================
-Copy this entire file into predictor.py.
+AdaptiveMind - Three-Factor Next-Sample Predictor
 
-It predicts:
-    NEXT CPU
-    NEXT MEMORY
-    NEXT ADAPTIVE RISK
+Predicts the next:
+    1. CPU utilization
+    2. Memory utilization
+    3. Context-switch count
 
-It does NOT copy the current values.
+Future risk is calculated from all three predictions.
 
-Model:
-    XGBoost autoregressive regression
-
-Training:
-    Past samples -> immediately following real sample
-
-Risk:
-    0.45 * predicted CPU + 0.55 * predicted Memory
-
-Validation:
-    Walk-forward validation on real historical data.
-
-Required:
-    pip install xgboost scikit-learn
+Risk formula:
+    35% CPU + 45% Memory + 20% Context-switch score
 """
 
 import csv
@@ -31,706 +17,344 @@ import os
 import time
 from datetime import datetime
 
+import numpy as np
+from xgboost import XGBRegressor
+
+
 DATA_FILE = "data.csv"
 OUTPUT_FILE = "adaptive_prediction.csv"
 
-INTERVAL = 5
 LAGS = 12
 MIN_ROWS = 40
+POLL_SECONDS = 2
+CONTEXT_LIMIT = 10_000_000
 
-CPU_W = 0.45
-MEM_W = 0.55
-
-
-# ============================================================
-# BASIC
-# ============================================================
-
-def clamp(x):
-    return max(0.0, min(100.0, float(x)))
+CPU_WEIGHT = 0.35
+MEMORY_WEIGHT = 0.45
+CONTEXT_WEIGHT = 0.20
 
 
-def calc_risk(cpu, memory):
+def clamp(value):
+    return max(0.0, min(100.0, float(value)))
+
+
+def context_score(context_switches):
+    return clamp(
+        (float(context_switches) / CONTEXT_LIMIT) * 100
+    )
+
+
+def calculate_risk(cpu, memory, context):
     return round(
-        clamp(
-            CPU_W * cpu +
-            MEM_W * memory
-        ),
+        CPU_WEIGHT * clamp(cpu)
+        + MEMORY_WEIGHT * clamp(memory)
+        + CONTEXT_WEIGHT * clamp(context),
         2
     )
 
 
-def risk_level(r):
-    if r >= 65:
+def risk_level(risk):
+    if risk >= 65:
         return "HIGH"
-    if r >= 35:
+    if risk >= 35:
         return "MEDIUM"
     return "LOW"
 
 
-def mean(values):
-    return sum(values) / len(values) if values else 0.0
-
-
-def std(values):
-    if len(values) < 2:
-        return 0.0
-    m = mean(values)
-    return (
-        sum((x - m) ** 2 for x in values) /
-        len(values)
-    ) ** 0.5
-
-
-def slope(values):
-    if len(values) < 2:
-        return 0.0
-
-    n = len(values)
-    xm = (n - 1) / 2
-    ym = mean(values)
-
-    num = sum(
-        (i - xm) * (values[i] - ym)
-        for i in range(n)
-    )
-
-    den = sum(
-        (i - xm) ** 2
-        for i in range(n)
-    )
-
-    return num / den if den else 0.0
-
-
-# ============================================================
-# READ MONITOR DATA
-# ============================================================
-
 def read_data():
-
     rows = []
 
     if not os.path.exists(DATA_FILE):
         return rows
 
-    try:
-        with open(
-            DATA_FILE,
-            "r",
-            newline="",
-            encoding="utf-8"
-        ) as f:
+    with open(
+        DATA_FILE,
+        "r",
+        newline="",
+        encoding="utf-8-sig"
+    ) as file:
 
-            reader = csv.DictReader(f)
+        reader = csv.DictReader(file)
 
-            for row in reader:
+        for row in reader:
+            try:
+                cpu = clamp(row["cpu"])
+                memory = clamp(row["memory"])
+                switches = max(
+                    0,
+                    float(row["context_switches"])
+                )
 
-                try:
-                    cpu = clamp(
-                        float(row.get("cpu", 0))
-                    )
-                    memory = clamp(
-                        float(row.get("memory", 0))
-                    )
-                except:
-                    continue
+                ctx = context_score(switches)
 
                 rows.append({
-                    "timestamp":
-                        row.get("timestamp", ""),
-                    "cpu":
-                        cpu,
-                    "memory":
-                        memory,
-                    "risk":
-                        calc_risk(cpu, memory),
-                    "workload":
-                        row.get("workload", "UNKNOWN")
+                    "timestamp": row["timestamp"],
+                    "cpu": cpu,
+                    "memory": memory,
+                    "context_switches": switches,
+                    "context": ctx,
+                    "workload": row.get(
+                        "workload", "UNKNOWN"
+                    ).upper()
                 })
 
-    except:
-        return []
+            except (KeyError, ValueError, TypeError):
+                continue
 
     return rows
 
 
-# ============================================================
-# AUTOREGRESSIVE FEATURES
-# ============================================================
-
-def features(history):
-
+def make_features(history):
     if len(history) < LAGS:
         return None
 
-    h = history[-LAGS:]
+    recent = history[-LAGS:]
 
-    cpu = [x["cpu"] for x in h]
-    mem = [x["memory"] for x in h]
-    rsk = [x["risk"] for x in h]
+    cpu = [r["cpu"] for r in recent]
+    memory = [r["memory"] for r in recent]
+    context = [r["context"] for r in recent]
 
-    f = []
+    features = []
 
-    # Full lag history.
-    f.extend(cpu)
-    f.extend(mem)
-    f.extend(rsk)
+    # Recent values in chronological order.
+    features.extend(cpu)
+    features.extend(memory)
+    features.extend(context)
 
-    # First differences.
-    dcpu = [
-        cpu[i] - cpu[i - 1]
-        for i in range(1, len(cpu))
-    ]
-
-    dmem = [
-        mem[i] - mem[i - 1]
-        for i in range(1, len(mem))
-    ]
-
-    drisk = [
-        rsk[i] - rsk[i - 1]
-        for i in range(1, len(rsk))
-    ]
-
-    f.extend(dcpu)
-    f.extend(dmem)
-    f.extend(drisk)
-
-    # Recent statistics.
-    for w in (3, 5, 8, 12):
-
-        c = cpu[-w:]
-        m = mem[-w:]
-        r = rsk[-w:]
-
-        f.extend([
-            mean(c),
-            mean(m),
-            mean(r),
-
-            std(c),
-            std(m),
-            std(r),
-
-            slope(c),
-            slope(m),
-            slope(r)
+    # Recent averages, minimums, maximums and trends.
+    for values in (cpu, memory, context):
+        features.extend([
+            float(np.mean(values)),
+            float(np.std(values)),
+            float(np.min(values)),
+            float(np.max(values)),
+            float(values[-1] - values[0])
         ])
 
-    # Short-term direction.
-    f.extend([
-        slope(cpu[-3:]),
-        slope(mem[-3:]),
-        slope(rsk[-3:])
-    ])
+    # Recent short-window averages.
+    for window in (3, 5, 8):
+        for values in (cpu, memory, context):
+            features.append(
+                float(np.mean(values[-window:]))
+            )
 
-    # Acceleration.
-    f.extend([
-        slope(cpu[-3:]) - slope(cpu[-6:-3]),
-        slope(mem[-3:]) - slope(mem[-6:-3]),
-        slope(rsk[-3:]) - slope(rsk[-6:-3])
-    ])
-
-    return f
+    return features
 
 
-# ============================================================
-# TRAIN
-# ============================================================
-
-def train(rows):
-
-    if len(rows) < MIN_ROWS:
-        return None
-
-    try:
-        from xgboost import XGBRegressor
-    except ImportError:
-        print(
-            "\nERROR: XGBoost is not installed."
-        )
-        print(
-            "Run: pip install xgboost scikit-learn"
-        )
-        return None
-
+def build_training_data(rows):
     X = []
     y_cpu = []
-    y_mem = []
+    y_memory = []
+    y_context = []
 
-    # IMPORTANT:
-    # features use rows BEFORE i
-    # target is row i
-    for i in range(LAGS, len(rows)):
+    for index in range(LAGS, len(rows)):
+        feature_row = make_features(rows[:index])
 
-        f = features(rows[:i])
-
-        if f is None:
+        if feature_row is None:
             continue
 
-        X.append(f)
-        y_cpu.append(rows[i]["cpu"])
-        y_mem.append(rows[i]["memory"])
+        X.append(feature_row)
+        y_cpu.append(rows[index]["cpu"])
+        y_memory.append(rows[index]["memory"])
+        y_context.append(rows[index]["context"])
+
+    return (
+        np.asarray(X, dtype=float),
+        np.asarray(y_cpu, dtype=float),
+        np.asarray(y_memory, dtype=float),
+        np.asarray(y_context, dtype=float)
+    )
+
+
+def create_model():
+    return XGBRegressor(
+        n_estimators=180,
+        max_depth=3,
+        learning_rate=0.04,
+        subsample=0.85,
+        colsample_bytree=0.90,
+        objective="reg:squarederror",
+        eval_metric="mae",
+        random_state=42,
+        n_jobs=-1,
+        verbosity=0
+    )
+
+
+def train_models(rows):
+    X, y_cpu, y_memory, y_context = build_training_data(rows)
 
     if len(X) < 25:
         return None
 
-    params = {
-        "n_estimators": 350,
-        "max_depth": 4,
-        "learning_rate": 0.03,
-        "subsample": 0.85,
-        "colsample_bytree": 0.90,
-        "min_child_weight": 2,
-        "reg_alpha": 0.05,
-        "reg_lambda": 1.0,
-        "objective": "reg:squarederror",
-        "eval_metric": "mae",
-        "random_state": 42,
-        "n_jobs": -1
-    }
+    # Chronological holdout: later samples are not used for training.
+    split = max(1, int(len(X) * 0.80))
 
-    cpu_model = XGBRegressor(**params)
-    mem_model = XGBRegressor(**params)
+    X_train = X[:split]
+    X_test = X[split:]
 
-    cpu_model.fit(
-        X,
-        y_cpu,
-        verbose=False
+    targets = (y_cpu, y_memory, y_context)
+    validation_mae = {}
+
+    # Evaluate on unseen later samples.
+    for name, target in zip(
+        ("cpu", "memory", "context"),
+        targets
+    ):
+        if len(X_test) > 0:
+            validation_model = create_model()
+            validation_model.fit(
+                X_train,
+                target[:split]
+            )
+
+            predictions = validation_model.predict(X_test)
+
+            validation_mae[name] = round(
+                float(np.mean(
+                    np.abs(predictions - target[split:])
+                )),
+                2
+            )
+        else:
+            validation_mae[name] = None
+
+    # Train final models using all available historical samples.
+    models = []
+
+    for target in targets:
+        model = create_model()
+        model.fit(X, target)
+        models.append(model)
+
+    return models, validation_mae
+
+
+def predict_next(rows, models):
+    feature_row = make_features(rows)
+
+    if feature_row is None:
+        return None
+
+    cpu_model, memory_model, context_model = models
+
+    features = np.asarray(
+        [feature_row],
+        dtype=float
     )
 
-    mem_model.fit(
-        X,
-        y_mem,
-        verbose=False
+    predicted_cpu = clamp(
+        cpu_model.predict(features)[0]
     )
 
-    return cpu_model, mem_model
-
-
-# ============================================================
-# STABILIZED NEXT-SAMPLE PREDICTION
-# ============================================================
-
-# These settings control forecast stability.
-# The CURRENT risk is always allowed to move freely.
-# Only the NEXT predicted values are smoothed.
-EMA_ALPHA = 0.25
-
-# Maximum amount the displayed forecast is allowed to move
-# from the previous forecast in one 5-second update.
-MAX_CPU_FORECAST_STEP = 4.0
-MAX_MEMORY_FORECAST_STEP = 2.0
-MAX_RISK_FORECAST_STEP = 3.0
-
-
-def ema_update(previous, new_value, alpha=EMA_ALPHA):
-    """
-    Exponential moving average.
-
-    Lower alpha = smoother forecast.
-    The raw XGBoost forecast is still the source; EMA only
-    removes sudden one-sample jumps.
-    """
-    if previous is None:
-        return float(new_value)
-
-    return (
-        alpha * float(new_value)
-        + (1.0 - alpha) * float(previous)
+    predicted_memory = clamp(
+        memory_model.predict(features)[0]
     )
 
-
-def limit_change(previous, new_value, maximum_step):
-    """
-    Prevent an unrealistic one-update jump in the displayed
-    forecast.
-
-    This does NOT change the current live CPU/memory values.
-    It only stabilizes the next-sample forecast.
-    """
-    if previous is None:
-        return float(new_value)
-
-    low = float(previous) - maximum_step
-    high = float(previous) + maximum_step
-
-    return max(low, min(high, float(new_value)))
-
-
-def stabilize_prediction(raw_prediction, previous_prediction):
-    """
-    Stabilization pipeline:
-
-        XGBoost raw prediction
-                 ↓
-        EMA smoothing
-                 ↓
-        maximum-step control
-                 ↓
-        risk recalculation from stabilized CPU/memory
-
-    Risk is NEVER independently guessed or smoothed.
-    It is always recalculated from the final predicted
-    CPU and memory values.
-    """
-
-    raw_cpu = raw_prediction["cpu"]
-    raw_memory = raw_prediction["memory"]
-
-    if previous_prediction is None:
-        cpu = raw_cpu
-        memory = raw_memory
-    else:
-        # Smooth the raw XGBoost forecast.
-        smooth_cpu = ema_update(
-            previous_prediction["cpu"],
-            raw_cpu
-        )
-
-        smooth_memory = ema_update(
-            previous_prediction["memory"],
-            raw_memory
-        )
-
-        # Stop sudden forecast jumps.
-        cpu = limit_change(
-            previous_prediction["cpu"],
-            smooth_cpu,
-            MAX_CPU_FORECAST_STEP
-        )
-
-        memory = limit_change(
-            previous_prediction["memory"],
-            smooth_memory,
-            MAX_MEMORY_FORECAST_STEP
-        )
-
-    cpu = round(clamp(cpu), 2)
-    memory = round(clamp(memory), 2)
-
-    # IMPORTANT:
-    # Predicted risk is calculated from predicted CPU and
-    # predicted memory. It is NOT copied from current risk.
-    calculated_risk = calc_risk(
-        cpu,
-        memory
+    predicted_context = clamp(
+        context_model.predict(features)[0]
     )
 
-    if previous_prediction is not None:
-        # Final risk movement guard. If the CPU/memory forecast
-        # itself permits the movement, the risk is recalculated
-        # from those values and then bounded only by the
-        # previous forecast's maximum display movement.
-        bounded_risk = limit_change(
-            previous_prediction["risk"],
-            calculated_risk,
-            MAX_RISK_FORECAST_STEP
-        )
-
-        # Keep CPU/memory and risk mathematically consistent.
-        # Instead of changing risk independently, adjust the
-        # predicted memory by the amount required to reach the
-        # bounded risk, then recalculate risk.
-        if abs(bounded_risk - calculated_risk) > 0.001:
-            required_memory = (
-                bounded_risk -
-                CPU_W * cpu
-            ) / MEM_W
-
-            # Only use the mathematically required value if it
-            # remains a valid memory percentage.
-            if 0.0 <= required_memory <= 100.0:
-                memory = round(
-                    clamp(required_memory),
-                    2
-                )
-
-    final_risk = calc_risk(
-        cpu,
-        memory
+    predicted_risk = calculate_risk(
+        predicted_cpu,
+        predicted_memory,
+        predicted_context
     )
 
     return {
-        "cpu": cpu,
-        "memory": memory,
-        "risk": final_risk
+        "cpu": round(predicted_cpu, 2),
+        "memory": round(predicted_memory, 2),
+        "context": round(predicted_context, 2),
+        "risk": predicted_risk
     }
 
 
-def predict(rows, models):
-    """
-    Generate a raw NEXT-SAMPLE prediction from XGBoost.
+def calculate_current(rows):
+    latest = rows[-1]
 
-    The current CPU/memory are inputs to the model but are
-    never returned as the prediction simply because they are
-    current values.
-    """
-
-    if models is None:
-        return None
-
-    f = features(rows)
-
-    if f is None:
-        return None
-
-    cpu_model, mem_model = models
-
-    raw_cpu = float(
-        cpu_model.predict([f])[0]
-    )
-
-    raw_memory = float(
-        mem_model.predict([f])[0]
-    )
-
-    raw_cpu = clamp(raw_cpu)
-    raw_memory = clamp(raw_memory)
-
-    return {
-        "cpu": round(raw_cpu, 2),
-        "memory": round(raw_memory, 2),
-        "risk": calc_risk(
-            raw_cpu,
-            raw_memory
-        )
-    }
-
-
-# ============================================================
-# WALK-FORWARD VALIDATION
-# ============================================================
-
-def validate(rows):
-
-    if len(rows) < MIN_ROWS + 5:
-        return None
-
-    try:
-        from xgboost import XGBRegressor
-    except:
-        return None
-
-    # Test the latest 20 historical transitions.
-    start = max(
-        MIN_ROWS,
-        LAGS + 10
-    )
-
-    test_points = list(
-        range(start, len(rows))
-    )[-20:]
-
-    cpu_errors = []
-    mem_errors = []
-    risk_errors = []
-
-    for i in test_points:
-
-        train_rows = rows[:i]
-
-        X = []
-        yc = []
-        ym = []
-
-        for j in range(
-            LAGS,
-            len(train_rows)
-        ):
-
-            f = features(
-                train_rows[:j]
-            )
-
-            if f is None:
-                continue
-
-            X.append(f)
-            yc.append(
-                train_rows[j]["cpu"]
-            )
-            ym.append(
-                train_rows[j]["memory"]
-            )
-
-        if len(X) < 25:
-            continue
-
-        p = {
-            "n_estimators": 180,
-            "max_depth": 4,
-            "learning_rate": 0.04,
-            "subsample": 0.85,
-            "colsample_bytree": 0.90,
-            "objective": "reg:squarederror",
-            "eval_metric": "mae",
-            "random_state": 42,
-            "n_jobs": -1
-        }
-
-        cm = XGBRegressor(**p)
-        mm = XGBRegressor(**p)
-
-        cm.fit(X, yc, verbose=False)
-        mm.fit(X, ym, verbose=False)
-
-        f = features(train_rows)
-
-        pc = clamp(
-            float(cm.predict([f])[0])
-        )
-
-        pm = clamp(
-            float(mm.predict([f])[0])
-        )
-
-        pr = calc_risk(pc, pm)
-
-        actual = rows[i]
-
-        cpu_errors.append(
-            abs(pc - actual["cpu"])
-        )
-
-        mem_errors.append(
-            abs(pm - actual["memory"])
-        )
-
-        risk_errors.append(
-            abs(pr - actual["risk"])
-        )
-
-    if not risk_errors:
-        return None
-
-    cpu_mae = mean(cpu_errors)
-    mem_mae = mean(mem_errors)
-    risk_mae = mean(risk_errors)
-
-    # Readable validation indicator.
-    accuracy = clamp(
-        100.0 - risk_mae
+    risk = calculate_risk(
+        latest["cpu"],
+        latest["memory"],
+        latest["context"]
     )
 
     return {
-        "cpu_mae": round(cpu_mae, 2),
-        "memory_mae": round(mem_mae, 2),
-        "risk_mae": round(risk_mae, 2),
-        "accuracy": round(accuracy, 2)
+        "cpu": latest["cpu"],
+        "memory": latest["memory"],
+        "context": latest["context"],
+        "context_switches": latest["context_switches"],
+        "risk": risk,
+        "workload": latest["workload"]
     }
 
 
-# ============================================================
-# OUTPUT FILE
-# ============================================================
+def write_prediction(current, prediction, validation):
+    file_exists = os.path.exists(OUTPUT_FILE)
 
-HEADER = [
-    "timestamp",
-    "selected_model",
-    "current_cpu",
-    "current_memory",
-    "current_risk",
-    "predicted_cpu",
-    "predicted_memory",
-    "predicted_risk",
-    "future_level",
-    "workload",
-    "status",
-    "risk_change",
-    "prediction_horizon",
-    "trend_predicted_cpu",
-    "trend_predicted_memory",
-    "trend_predicted_risk",
-    "rf_predicted_cpu",
-    "rf_predicted_memory",
-    "rf_predicted_risk",
-    "trend_recent_risk_mae",
-    "rf_recent_risk_mae",
-    "actual_cpu",
-    "actual_memory",
-    "actual_risk",
-    "selected_cpu_error",
-    "selected_memory_error",
-    "selected_risk_error",
-    "prediction_accuracy"
-]
+    header = [
+        "timestamp",
+        "selected_model",
+        "current_cpu",
+        "current_memory",
+        "current_risk",
+        "predicted_cpu",
+        "predicted_memory",
+        "predicted_risk",
+        "future_level",
+        "workload",
+        "status",
+        "risk_change",
+        "prediction_horizon",
+        "trend_predicted_cpu",
+        "trend_predicted_memory",
+        "trend_predicted_risk",
+        "rf_predicted_cpu",
+        "rf_predicted_memory",
+        "rf_predicted_risk",
+        "trend_recent_risk_mae",
+        "rf_recent_risk_mae",
+        "actual_cpu",
+        "actual_memory",
+        "actual_risk",
+        "selected_cpu_error",
+        "selected_memory_error",
+        "selected_risk_error",
+        "prediction_accuracy",
+        "current_context_score",
+        "predicted_context_score",
+        "current_context_switches",
+        "predicted_context_switches",
+        "cpu_mae",
+        "memory_mae",
+        "context_mae"
+    ]
 
-
-def write_prediction(
-    current,
-    prediction,
-    validation
-):
-
-    # Always use the new schema.
-    # Old dashboard files are backed up automatically.
-    if not os.path.exists(OUTPUT_FILE):
-
-        with open(
-            OUTPUT_FILE,
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as f:
-
-            csv.writer(f).writerow(
-                HEADER
-            )
-
-    else:
-
+    # Back up an old file if its column structure differs.
+    if file_exists:
         try:
             with open(
                 OUTPUT_FILE,
                 "r",
                 newline="",
-                encoding="utf-8"
-            ) as f:
+                encoding="utf-8-sig"
+            ) as file:
+                old_header = next(csv.reader(file), [])
 
-                old_header = next(
-                    csv.reader(f),
-                    []
-                )
+            if old_header != header:
+                backup = "adaptive_prediction_backup.csv"
 
-            if old_header != HEADER:
-
-                backup = (
-                    OUTPUT_FILE
-                    .replace(
-                        ".csv",
-                        "_old.csv"
-                    )
-                )
-
-                if os.path.exists(
-                    backup
-                ):
+                if os.path.exists(backup):
                     os.remove(backup)
 
-                os.replace(
-                    OUTPUT_FILE,
-                    backup
-                )
+                os.replace(OUTPUT_FILE, backup)
+                file_exists = False
 
-                with open(
-                    OUTPUT_FILE,
-                    "w",
-                    newline="",
-                    encoding="utf-8"
-                ) as f:
-
-                    csv.writer(f).writerow(
-                        HEADER
-                    )
-
-        except:
-            pass
+        except (OSError, csv.Error):
+            print("Could not inspect old prediction CSV.")
+            return
 
     risk_change = round(
-        prediction["risk"] -
-        current["risk"],
+        prediction["risk"] - current["risk"],
         2
     )
 
@@ -741,280 +365,164 @@ def write_prediction(
     else:
         status = "STABLE"
 
-    if validation:
+    cpu_mae = validation.get("cpu")
+    memory_mae = validation.get("memory")
+    context_mae = validation.get("context")
 
-        cpu_mae = validation["cpu_mae"]
-        mem_mae = validation["memory_mae"]
-        risk_mae = validation["risk_mae"]
-        accuracy = validation["accuracy"]
+    risk_mae = (
+        CPU_WEIGHT * cpu_mae
+        + MEMORY_WEIGHT * memory_mae
+        + CONTEXT_WEIGHT * context_mae
+        if all(
+            value is not None
+            for value in (cpu_mae, memory_mae, context_mae)
+        )
+        else None
+    )
 
-    else:
-
-        cpu_mae = "N/A"
-        mem_mae = "N/A"
-        risk_mae = "N/A"
-        accuracy = "N/A"
+    accuracy = (
+        round(max(0, 100 - risk_mae), 2)
+        if risk_mae is not None
+        else "N/A"
+    )
 
     with open(
         OUTPUT_FILE,
         "a",
         newline="",
         encoding="utf-8"
-    ) as f:
+    ) as file:
 
-        csv.writer(f).writerow([
+        writer = csv.writer(file)
 
-            datetime.now().strftime(
-                "%Y-%m-%d %H:%M:%S"
-            ),
+        if not file_exists:
+            writer.writerow(header)
 
+        writer.writerow([
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "XGBOOST",
-
             current["cpu"],
             current["memory"],
             current["risk"],
-
             prediction["cpu"],
             prediction["memory"],
             prediction["risk"],
-
-            risk_level(
-                prediction["risk"]
-            ),
-
+            risk_level(prediction["risk"]),
             current["workload"],
-
             status,
-
             risk_change,
-
             "NEXT SAMPLE",
-
-            # Compatibility fields.
             prediction["cpu"],
             prediction["memory"],
             prediction["risk"],
-
             "N/A",
             "N/A",
             "N/A",
-
             "N/A",
-            "N/A",
-
+            risk_mae if risk_mae is not None else "N/A",
             "",
             "",
             "",
             "",
             "",
             "",
-
-            accuracy
+            accuracy,
+            current["context"],
+            prediction["context"],
+            current["context_switches"],
+            round(
+                prediction["context"] / 100 * CONTEXT_LIMIT,
+                2
+            ),
+            cpu_mae if cpu_mae is not None else "N/A",
+            memory_mae if memory_mae is not None else "N/A",
+            context_mae if context_mae is not None else "N/A"
         ])
 
 
-# ============================================================
-# TERMINAL
-# ============================================================
-
-def show(
-    current,
-    prediction,
-    validation
-):
-
-    print("\n" + "=" * 72)
-    print("        ADAPTIVEMIND - NEXT SAMPLE FORECAST")
-    print("=" * 72)
-
-    print(
-        f"CURRENT CPU       : "
-        f"{current['cpu']:.2f}%"
-    )
-
-    print(
-        f"CURRENT MEMORY    : "
-        f"{current['memory']:.2f}%"
-    )
-
-    print(
-        f"CURRENT RISK      : "
-        f"{current['risk']:.2f}"
-    )
-
-    print("-" * 72)
-
-    print("PREDICTED NEXT SAMPLE")
-
-    print(
-        f"NEXT CPU          : "
-        f"{prediction['cpu']:.2f}%"
-    )
-
-    print(
-        f"NEXT MEMORY       : "
-        f"{prediction['memory']:.2f}%"
-    )
-
-    print(
-        f"NEXT ADAPTIVE RISK: "
-        f"{prediction['risk']:.2f}"
-    )
-
-    print(
-        f"FUTURE LEVEL      : "
-        f"{risk_level(prediction['risk'])}"
-    )
-
-    print(
-        f"RISK CHANGE       : "
-        f"{prediction['risk'] - current['risk']:+.2f}"
-    )
-
-    print("-" * 72)
-
-    print(
-        "FORMULA:"
-    )
-
-    print(
-        f"({CPU_W} x {prediction['cpu']:.2f}) + "
-        f"({MEM_W} x {prediction['memory']:.2f})"
-    )
-
-    print(
-        f"= {prediction['risk']:.2f}"
-    )
-
-    print("-" * 72)
-
-    print(
-        "MODEL             : XGBOOST"
-    )
-
-    if validation:
-
-        print(
-            f"CPU MAE           : "
-            f"{validation['cpu_mae']:.2f}"
-        )
-
-        print(
-            f"MEMORY MAE        : "
-            f"{validation['memory_mae']:.2f}"
-        )
-
-        print(
-            f"RISK MAE          : "
-            f"{validation['risk_mae']:.2f}"
-        )
-
-        print(
-            f"VALIDATION ACCURACY: "
-            f"{validation['accuracy']:.2f}%"
-        )
-
-    else:
-
-        print(
-            "VALIDATION        : "
-            "Collecting enough history"
-        )
-
-    print("=" * 72)
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
 def main():
-
-    print("\n" + "=" * 72)
-    print("AdaptiveMind - REAL NEXT-SAMPLE PREDICTOR")
-    print("=" * 72)
-    print("Algorithm : XGBoost Regression")
-    print("Target    : NEXT CPU + NEXT MEMORY")
-    print("Risk      : 0.45*CPU + 0.55*MEMORY")
-    print("Validation: Walk-forward")
-    print("=" * 72)
+    print("=" * 70)
+    print("ADAPTIVEMIND - THREE-FACTOR NEXT-SAMPLE PREDICTOR")
+    print("Model: XGBoost Regression")
+    print("Risk: 35% CPU + 45% Memory + 20% Context Switches")
+    print("=" * 70)
 
     last_timestamp = None
-    validation = None
-    last_validation = 0
-    previous_prediction = None
 
     while True:
+        try:
+            rows = read_data()
 
-        rows = read_data()
-
-        if len(rows) >= MIN_ROWS:
+            if len(rows) < MIN_ROWS:
+                print(
+                    f"\rCollecting data: {len(rows)}/{MIN_ROWS} samples",
+                    end="",
+                    flush=True
+                )
+                time.sleep(POLL_SECONDS)
+                continue
 
             timestamp = rows[-1]["timestamp"]
 
-            if timestamp != last_timestamp:
+            # Only create a new prediction when monitoring
+            # has added a genuinely new sample.
+            if timestamp == last_timestamp:
+                time.sleep(POLL_SECONDS)
+                continue
 
-                models = train(rows)
+            last_timestamp = timestamp
 
-                raw_prediction = predict(
-                    rows,
-                    models
-                )
+            print("\nTraining predictor...")
 
-                if raw_prediction:
+            trained = train_models(rows)
 
-                    # Stabilize ONLY the future forecast.
-                    # Current CPU/memory/risk remain the real
-                    # values from data.csv.
-                    prediction = stabilize_prediction(
-                        raw_prediction,
-                        previous_prediction
-                    )
+            if trained is None:
+                print("Not enough training samples yet.")
+                time.sleep(POLL_SECONDS)
+                continue
 
-                    # Recalculate validation every 30 seconds.
-                    if (
-                        validation is None
-                        or
-                        time.time() -
-                        last_validation >= 30
-                    ):
+            models, validation = trained
 
-                        validation = validate(
-                            rows
-                        )
+            current = calculate_current(rows)
+            prediction = predict_next(rows, models)
 
-                        last_validation = (
-                            time.time()
-                        )
+            if prediction is None:
+                print("Could not generate a prediction.")
+                time.sleep(POLL_SECONDS)
+                continue
 
-                    write_prediction(
-                        rows[-1],
-                        prediction,
-                        validation
-                    )
-
-                    # This becomes the reference for the next
-                    # forecast update.
-                    previous_prediction = prediction
-
-                    show(
-                        rows[-1],
-                        prediction,
-                        validation
-                    )
-
-                last_timestamp = timestamp
-
-        else:
-
-            print(
-                f"\rReal samples collected: "
-                f"{len(rows)}/{MIN_ROWS}",
-                end="",
-                flush=True
+            write_prediction(
+                current,
+                prediction,
+                validation
             )
 
-        time.sleep(INTERVAL)
+            print("\nCURRENT SYSTEM")
+            print(f"CPU: {current['cpu']:.2f}%")
+            print(f"Memory: {current['memory']:.2f}%")
+            print(f"Context score: {current['context']:.2f}")
+            print(f"Current risk: {current['risk']:.2f}")
+
+            print("\nPREDICTED NEXT SAMPLE")
+            print(f"Future CPU: {prediction['cpu']:.2f}%")
+            print(f"Future memory: {prediction['memory']:.2f}%")
+            print(f"Future context score: {prediction['context']:.2f}")
+            print(f"Next predicted risk: {prediction['risk']:.2f}")
+
+            print("\nVALIDATION MAE")
+            print(f"CPU MAE: {validation['cpu']}")
+            print(f"Memory MAE: {validation['memory']}")
+            print(f"Context MAE: {validation['context']}")
+
+            print("\nPrediction saved to adaptive_prediction.csv")
+
+        except KeyboardInterrupt:
+            print("\nPredictor stopped.")
+            break
+
+        except Exception as error:
+            print(f"\nPredictor error: {error}")
+            time.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":

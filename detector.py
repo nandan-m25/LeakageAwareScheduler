@@ -2,196 +2,148 @@ import csv
 import os
 import statistics
 
-
-# ==========================================
-# AdaptiveMind - Adaptive Risk Detector
-# ==========================================
-
 DATA_FILE = "data.csv"
 
-
-print("=== AdaptiveMind Adaptive Detection ===")
-
-
-# ------------------------------------------
-# Check data file
-# ------------------------------------------
-
-if not os.path.exists(DATA_FILE):
-    print("ERROR: data.csv not found.")
-    exit()
+CPU_WEIGHT = 0.35
+MEMORY_WEIGHT = 0.45
+CONTEXT_WEIGHT = 0.20
+CONTEXT_LIMIT = 10_000_000
 
 
-# ------------------------------------------
-# Read data
-# ------------------------------------------
+def calculate_risk(cpu, memory, context_switches):
+    cpu = max(0, min(100, float(cpu)))
+    memory = max(0, min(100, float(memory)))
 
-rows = []
-
-with open(DATA_FILE, "r", newline="") as file:
-    reader = csv.DictReader(file)
-
-    for row in reader:
-
-        try:
-            cpu = float(row["cpu"])
-            memory = float(row["memory"])
-
-            rows.append({
-                "timestamp": row["timestamp"],
-                "cpu": cpu,
-                "memory": memory,
-                "process": row["process"],
-                "workload": row["workload"],
-                "context_switches": int(
-                    float(row["context_switches"])
-                )
-            })
-
-        except (ValueError, KeyError):
-            continue
-
-
-# ------------------------------------------
-# Check if enough data exists
-# ------------------------------------------
-
-if len(rows) == 0:
-
-    print("No valid data found in data.csv.")
-    exit()
-
-
-# ------------------------------------------
-# Calculate adaptive risk
-# ------------------------------------------
-
-def calculate_risk(cpu, memory):
-
-    # CPU contribution
-    cpu_risk = min(cpu, 100)
-
-    # Memory contribution
-    memory_risk = min(memory, 100)
-
-    # Weighted adaptive risk
-    risk = (
-        cpu_risk * 0.45
-        + memory_risk * 0.55
+    context_score = max(
+        0,
+        min(100, (float(context_switches) / CONTEXT_LIMIT) * 100)
     )
 
-    return round(risk, 2)
+    risk = (
+        cpu * CPU_WEIGHT
+        + memory * MEMORY_WEIGHT
+        + context_score * CONTEXT_WEIGHT
+    )
 
+    return round(min(100, risk), 2)
 
-# ------------------------------------------
-# Determine risk level
-# ------------------------------------------
 
 def risk_level(risk):
-
     if risk >= 65:
         return "HIGH"
-
     elif risk >= 35:
         return "MEDIUM"
+    return "LOW"
 
+
+def load_data():
+    if not os.path.exists(DATA_FILE):
+        raise FileNotFoundError(
+            f"{DATA_FILE} not found. Run monitor.py first."
+        )
+
+    rows = []
+
+    with open(DATA_FILE, "r", newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+
+        for row in reader:
+            try:
+                clean = {
+                    key.strip().lower(): value.strip()
+                    for key, value in row.items()
+                    if key and value is not None
+                }
+
+                rows.append({
+                    "timestamp": clean["timestamp"],
+                    "cpu": float(clean["cpu"]),
+                    "memory": float(clean["memory"]),
+                    "process": clean["process"],
+                    "workload": clean["workload"].upper(),
+                    "context_switches": int(
+                        float(clean["context_switches"])
+                    )
+                })
+
+            except (ValueError, KeyError, AttributeError):
+                continue
+
+    return rows
+
+
+def main():
+    print("\n" + "=" * 65)
+    print("       ADAPTIVEMIND - RESOURCE RISK DETECTOR")
+    print("=" * 65)
+
+    rows = load_data()
+
+    if not rows:
+        print("No valid monitoring records found.")
+        return
+
+    recent_rows = rows[-15:]
+    risks = []
+
+    print("\nRECENT RESOURCE ANALYSIS")
+    print("-" * 65)
+
+    for row in recent_rows:
+        risk = calculate_risk(
+            row["cpu"],
+            row["memory"],
+            row["context_switches"]
+        )
+
+        level = risk_level(risk)
+        risks.append(risk)
+
+        print(
+            f"Workload: {row['workload']:<8} | "
+            f"CPU: {row['cpu']:6.2f}% | "
+            f"Memory: {row['memory']:6.2f}% | "
+            f"Risk: {risk:6.2f} | "
+            f"Level: {level}"
+        )
+
+    average_risk = statistics.mean(risks)
+
+    deviation = (
+        statistics.stdev(risks)
+        if len(risks) > 1 else 0
+    )
+
+    level = risk_level(average_risk)
+
+    if level == "HIGH":
+        recommendation = "DEFER NON-CRITICAL WORKLOADS"
+    elif level == "MEDIUM":
+        recommendation = "NORMAL SCHEDULING WITH MONITORING"
     else:
-        return "LOW"
+        recommendation = "ALLOW NORMAL SCHEDULING"
+
+    print("\n" + "=" * 65)
+    print("             FINAL DETECTION REPORT")
+    print("=" * 65)
+
+    print(f"Total Valid Samples : {len(rows)}")
+    print(f"Analyzed Samples    : {len(recent_rows)}")
+    print(f"Average Risk        : {average_risk:.2f}/100")
+    print(f"Risk Deviation      : {deviation:.2f}")
+    print(f"Overall Risk Level  : {level}")
+    print(f"Recommendation      : {recommendation}")
+
+    print("\nRisk Formula:")
+    print("CPU = 35%, Memory = 45%, Context Switches = 20%")
+
+    print("\n" + "=" * 65)
+    print("          RESOURCE DETECTION COMPLETED")
+    print("=" * 65)
 
 
-# ------------------------------------------
-# Analyze recent samples
-# ------------------------------------------
-
-recent_rows = rows[-10:]
-
-
-risk_values = []
-
-
-print("\n=== Recent Analysis ===")
-
-
-for row in recent_rows:
-
-    risk = calculate_risk(
-        row["cpu"],
-        row["memory"]
-    )
-
-    level = risk_level(risk)
-
-    risk_values.append(risk)
-
-    print(
-        f"Workload: {row['workload']} | "
-        f"CPU: {row['cpu']:.2f}% | "
-        f"Memory: {row['memory']:.2f}% | "
-        f"Adaptive Risk Score: {risk:.2f}/100 | "
-        f"Risk Level: {level}"
-    )
-
-
-# ------------------------------------------
-# Overall adaptive risk
-# ------------------------------------------
-
-average_risk = statistics.mean(risk_values)
-
-overall_level = risk_level(average_risk)
-
-
-# ------------------------------------------
-# Calculate deviation
-# ------------------------------------------
-
-if len(risk_values) > 1:
-    deviation = statistics.stdev(risk_values)
-else:
-    deviation = 0
-
-
-# ------------------------------------------
-# Adaptive recommendation
-# ------------------------------------------
-
-if overall_level == "HIGH":
-
-    recommendation = "DEFER / LOW PRIORITY"
-
-elif overall_level == "MEDIUM":
-
-    recommendation = "NORMAL PRIORITY"
-
-else:
-
-    recommendation = "ALLOW / HIGH PRIORITY"
-
-
-# ------------------------------------------
-# Final result
-# ------------------------------------------
-
-print("\n=== Adaptive Detection Complete ===")
-
-print(
-    f"Average Adaptive Risk: "
-    f"{average_risk:.2f}/100"
-)
-
-print(
-    f"Risk Deviation: "
-    f"{deviation:.2f}"
-)
-
-print(
-    f"Overall Risk Level: "
-    f"{overall_level}"
-)
-
-print(
-    f"Recommended Action: "
-    f"{recommendation}"
-)
-
-print("\n=== Detection Finished ===")
+if __name__ == "__main__":
+    try:
+        main()
+    except (FileNotFoundError, PermissionError, OSError) as error:
+        print(f"ERROR: {error}")
